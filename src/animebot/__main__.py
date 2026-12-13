@@ -11,8 +11,11 @@ from animebot.clock import SystemClock
 from animebot.config import Settings
 from animebot.db import Database
 from animebot.guard import AccountGuard
+from animebot.metadata import BangumiClient, MetadataResolver, TmdbClient
 from animebot.organizer import Organizer
 from animebot.qbittorrent import QbitClient
+from animebot.telegram import TelegramDownloader
+from animebot.userbot import UserbotClient
 from animebot.worker import TaskWorker
 
 logger = logging.getLogger("animebot")
@@ -61,6 +64,8 @@ async def amain(args: argparse.Namespace) -> int:
             logger.info("qBittorrent: %s", settings.qbit_url)
             logger.info("account: %s", guard.status_line())
             logger.info("guard health: %s", await guard.health())
+            ready, reason = UserbotClient(settings, guard).readiness()
+            logger.info("userbot: %s", "ready" if ready else reason)
             return 0
 
         if not settings.account_enabled:
@@ -74,17 +79,33 @@ async def amain(args: argparse.Namespace) -> int:
             speed_limit_mbps=settings.speed_limit_mbps,
         )
         await qbit.start()
+        userbot = UserbotClient(settings, guard)
+        await userbot.start()
+        resolver = MetadataResolver(
+            BangumiClient(user_agent=settings.bangumi_user_agent)
+            if settings.bangumi_enabled
+            else None,
+            TmdbClient(settings.tmdb_api_key.get_secret_value())
+            if settings.tmdb_api_key is not None
+            else None,
+        )
         worker = TaskWorker(
             db,
             qbit,
             Organizer(settings.media_dir, settings.unidentified_dir),
             clock=SystemClock(),
+            userbot=userbot,
+            downloader=TelegramDownloader(guard, speed_limit_mbps=settings.speed_limit_mbps),
+            guard=guard,
+            download_dir=settings.download_dir / "telegram",
+            resolver=resolver,
         )
         logger.info("qBittorrent: %s (save path %s)", settings.qbit_url, settings.qbit_save_path)
         try:
             await run_bot(settings, db, guard, worker)
         finally:
             worker.stop()
+            await userbot.stop()
             await qbit.close()
         return 0
     finally:

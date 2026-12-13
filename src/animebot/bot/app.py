@@ -33,8 +33,17 @@ COMMANDS = [
 class BotNotifier:
     """Edits the task status message in place, falling back to a fresh message."""
 
-    def __init__(self, bot: Bot) -> None:
+    def __init__(self, bot: Bot, admin_user_id: int = 0) -> None:
         self._bot = bot
+        self._admin_user_id = admin_user_id
+
+    async def send_admin(self, text: str) -> None:
+        if not self._admin_user_id:
+            return
+        try:
+            await self._bot.send_message(self._admin_user_id, text)
+        except TelegramAPIError:
+            logger.exception("failed to send admin notification")
 
     async def update(self, task: Task, text: str) -> int | None:
         if not task.chat_id:
@@ -80,9 +89,11 @@ async def run_bot(
     dispatcher.message.outer_middleware(AdminOnlyMiddleware(settings.admin_user_id, db, guard))
     dispatcher.include_router(router)
 
+    notifier = BotNotifier(bot, settings.admin_user_id)
+    guard.set_notifier(notifier.send_admin)
     worker_task: asyncio.Task[None] | None = None
     if worker is not None:
-        worker.set_notifier(BotNotifier(bot))
+        worker.set_notifier(notifier)
         worker_task = asyncio.create_task(worker.run_forever(), name="animebot-worker")
 
     await bot.set_my_commands(COMMANDS)

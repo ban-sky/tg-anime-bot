@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -10,6 +11,8 @@ from animebot.clock import Clock
 from animebot.config import Settings
 from animebot.db import Database
 from animebot.models import GuardHealth, Phase
+
+logger = logging.getLogger(__name__)
 
 
 class GuardError(Exception):
@@ -79,8 +82,12 @@ class AccountGuard:
         self._clock = clock
         self._sleep = sleep or asyncio.sleep
         self._gate = asyncio.Lock()
+        self._notifier: Callable[[str], Awaitable[None]] | None = None
 
     # ── public API ───────────────────────────────────────────────────
+
+    def set_notifier(self, notifier: Callable[[str], Awaitable[None]] | None) -> None:
+        self._notifier = notifier
 
     def phase(self) -> Phase:
         created = self._settings.account_created_at
@@ -245,6 +252,11 @@ class AccountGuard:
             "entered",
             ("notify:" if notify else "") + reason,
         )
+        if notify and self._notifier is not None:
+            try:
+                await self._notifier(self._cooldown_text(until.isoformat(), reason))
+            except Exception:  # noqa: BLE001 - a failed notification must not break the gate
+                logger.exception("failed to deliver cooldown notification")
 
     def _cooldown_text(self, until_iso: str, reason: str) -> str:
         until = _parse_dt(until_iso)

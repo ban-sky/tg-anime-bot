@@ -12,9 +12,21 @@ from typing import Protocol
 
 from animebot.clock import Clock, SystemClock
 from animebot.db import Database
+from animebot.guard import AccountGuard, GuardError
+from animebot.metadata import MetadataResolver
 from animebot.models import Task, TaskKind, TaskState
-from animebot.organizer import Organizer, OrganizeResult, collect_videos
+from animebot.organizer import Organizer, OrganizeResult, collect_videos, parse_media_name
 from animebot.qbittorrent import QbitClient, QbitError, TorrentStatus
+from animebot.redact import redact
+from animebot.telegram import (
+    DownloadCancelled,
+    TelegramAuthError,
+    TelegramDownloaderProtocol,
+    TelegramDownloadError,
+    safe_download_name,
+    size_mb,
+)
+from animebot.userbot import UserbotClient
 
 logger = logging.getLogger(__name__)
 
@@ -47,11 +59,21 @@ class TaskWorker:
         config: WorkerConfig | None = None,
         clock: Clock | None = None,
         sleep: Callable[[float], Awaitable[None]] | None = None,
+        userbot: UserbotClient | None = None,
+        downloader: TelegramDownloaderProtocol | None = None,
+        guard: AccountGuard | None = None,
+        download_dir: Path = Path("/downloads/telegram"),
+        resolver: MetadataResolver | None = None,
     ) -> None:
         self._db = db
         self._qbit = qbit
         self._organizer = organizer
         self._notifier = notifier
+        self._userbot = userbot
+        self._downloader = downloader
+        self._guard = guard
+        self._download_dir = download_dir
+        self._resolver = resolver
         self._config = config or WorkerConfig()
         self._clock = clock or SystemClock()
         self._sleep = sleep or asyncio.sleep
@@ -89,12 +111,25 @@ class TaskWorker:
         try:
             if task.kind is TaskKind.MAGNET:
                 await self._process_magnet(task)
+            elif task.kind is TaskKind.TELEGRAM_FILE:
+                await self._process_telegram(task)
             else:
                 raise WorkerError(f"{task.kind.value} 下载将在后续版本接入")
         except asyncio.CancelledError:
             raise
+        except DownloadCancelled:
+            if not await self._cancelled(task):
+                await self._fail(task, WorkerError("下载已取消"), immediate=True)
+        except GuardError as exc:
+            await self._fail(task, exc, immediate=True)
         except WorkerError as exc:
             await self._fail(task, exc, immediate=True)
+        except TelegramAuthError as exc:
+            if self._userbot is not None:
+                await self._userbot.invalidate("账号会话失效，请重新运行 animebot-login")
+            await self._fail(task, exc, immediate=True)
+        except TelegramDownloadError as exc:
+            await self._fail(task, exc)
         except QbitError as exc:
             await self._fail(task, exc)
         except Exception as exc:  # noqa: BLE001 - keep the queue alive on unexpected errors
@@ -138,6 +173,66 @@ class TaskWorker:
         results = await self._organize(task, status)
         task.state = TaskState.DONE
         task.progress = 1.0
+        task.error = None
+        await self._save(task)
+        await self._notify(task, _done_text(results))
+
+    async def _process_telegram(self, task: Task) -> None:
+        assert task.plan is not None
+        if self._userbot is None or not self._userbot.available:
+            raise WorkerError("userbot 未启动（养号期或未登录），暂时不能下载频道文件")
+        if self._downloader is None or self._guard is None:
+            raise WorkerError("频道文件下载器未配置")
+        plan = task.plan
+        if not plan.channel or not plan.message_id:
+            raise WorkerError("任务缺少频道或消息 ID")
+
+        client = self._userbot.client
+        await self._guard.acquire("read")
+        file = await self._downloader.resolve(client, plan.channel, plan.message_id)
+        task.total_bytes = file.size
+        plan.file_name = file.name
+        plan.file_size = file.size
+        plan.file_id = file.file_id
+        plan.file_unique_id = file.unique_id
+        await self._save(task)
+
+        await self._guard.acquire("download", size_mb(file.size))
+        task.state = TaskState.DOWNLOADING
+        await self._save(task)
+        await self._notify(
+            task,
+            f"⬇️ 开始下载频道文件\n{_escape(file.name)}\n{_gb(file.size)} · 上限 5 MB/s",
+        )
+
+        destination = self._download_dir / task.id / safe_download_name(file.name, f"{task.id}.bin")
+
+        async def progress(done: int, total: int) -> None:
+            task.downloaded_bytes = done
+            task.total_bytes = total or file.size
+            task.progress = done / task.total_bytes if task.total_bytes else 0.0
+            await self._save(task)
+            await self._progress_notify_values(task)
+
+        async def cancelled() -> bool:
+            return await self._cancelled(task)
+
+        path = await self._downloader.download(
+            client,
+            file,
+            destination,
+            task_id=task.id,
+            on_progress=progress,
+            is_cancelled=cancelled,
+        )
+        await self._guard.record("success")
+
+        task.state = TaskState.ORGANIZING
+        task.progress = 1.0
+        await self._save(task)
+        await self._notify(task, "📂 下载完成，正在整理文件…")
+        results = [self._organizer.organize(path, plan)]
+        task.state = TaskState.DONE
         task.error = None
         await self._save(task)
         await self._notify(task, _done_text(results))
@@ -193,6 +288,18 @@ class TaskWorker:
         videos = collect_videos(root)
         if not videos:
             raise WorkerError(f"下载内容里没有视频文件：{root}")
+        if self._resolver is not None and task.plan is not None:
+            guess = parse_media_name(videos[0].name)
+            metadata = await self._resolver.resolve(task.plan.title or guess.title)
+            if metadata is not None:
+                task.plan.title = metadata.title
+                if metadata.year:
+                    task.plan.year = metadata.year
+                if metadata.season:
+                    task.plan.season = metadata.season
+                if metadata.episode:
+                    task.plan.episode = metadata.episode
+                await self._save(task)
         results: list[OrganizeResult] = []
         for video in videos:
             results.append(self._organizer.organize(video, task.plan))
@@ -215,12 +322,12 @@ class TaskWorker:
 
     async def _fail(self, task: Task, exc: Exception, immediate: bool = False) -> None:
         task.attempts += 1
-        task.error = str(exc)[:500]
+        task.error = redact(str(exc))[:500]
         if task.attempts >= self._config.max_attempts or immediate:
             task.state = TaskState.FAILED
             await self._save(task)
             await self._notify(task, f"❌ 任务失败：{_escape(task.error)}")
-            logger.error("task %s failed: %s", task.id, exc)
+            logger.error("task %s failed: %s", task.id, redact(str(exc)))
             return
         task.state = TaskState.QUEUED
         await self._save(task)
@@ -244,6 +351,16 @@ class TaskWorker:
         if message_id and message_id != task.status_message_id:
             task.status_message_id = message_id
             await self._db.save_task(task)
+
+    async def _progress_notify_values(self, task: Task) -> None:
+        bucket = int(task.progress * 20)
+        if self._last_notified.get(task.id) == bucket:
+            return
+        self._last_notified[task.id] = bucket
+        await self._notify(
+            task,
+            f"⬇️ {task.progress * 100:.1f}% · {_gb(task.downloaded_bytes)}/{_gb(task.total_bytes)}",
+        )
 
     async def _progress_notify(self, task: Task, status: TorrentStatus) -> None:
         bucket = int(task.progress * 10)
