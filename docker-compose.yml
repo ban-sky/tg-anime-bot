@@ -11,7 +11,7 @@ services:
   animebot:
     build:
       context: .
-    image: tg-anime-bot:local
+    image: ghcr.io/ban-sky/tg-anime-bot:${IMAGE_TAG:-latest}
     restart: unless-stopped
     env_file:
       - .env
