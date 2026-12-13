@@ -20,7 +20,9 @@ jobs:
       - name: Install
         run: pip install -e ".[dev]"
       - name: Lint
-        run: ruff check .
+        run: |
+          ruff check .
+          ruff format --check .
       - name: Test
         run: pytest -q
 
@@ -35,3 +37,11 @@ jobs:
           docker compose config >/dev/null
       - name: Build image
         run: docker build -t tg-anime-bot:ci .
+      - name: Smoke test entrypoint
+        run: |
+          docker run --rm \
+            -e BOT_TOKEN=123456:TEST \
+            -e ADMIN_USER_ID=10001 \
+            -e ACCOUNT_CREATED_AT=2026-01-01 \
+            -e QBIT_URL=http://qbittorrent:8080 \
+            tg-anime-bot:ci python -m animebot --check

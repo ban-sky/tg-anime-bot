@@ -11,6 +11,9 @@ from animebot.clock import SystemClock
 from animebot.config import Settings
 from animebot.db import Database
 from animebot.guard import AccountGuard
+from animebot.organizer import Organizer
+from animebot.qbittorrent import QbitClient
+from animebot.worker import TaskWorker
 
 logger = logging.getLogger("animebot")
 
@@ -62,7 +65,27 @@ async def amain(args: argparse.Namespace) -> int:
 
         if not settings.account_enabled:
             logger.warning("ACCOUNT_ENABLED=false，userbot 不会启动，仅 Bot 可用")
-        await run_bot(settings, db, guard)
+
+        qbit = QbitClient(
+            settings.qbit_url,
+            settings.qbit_username,
+            settings.qbit_password.get_secret_value(),
+            save_path=settings.qbit_save_path,
+            speed_limit_mbps=settings.speed_limit_mbps,
+        )
+        await qbit.start()
+        worker = TaskWorker(
+            db,
+            qbit,
+            Organizer(settings.media_dir, settings.unidentified_dir),
+            clock=SystemClock(),
+        )
+        logger.info("qBittorrent: %s (save path %s)", settings.qbit_url, settings.qbit_save_path)
+        try:
+            await run_bot(settings, db, guard, worker)
+        finally:
+            worker.stop()
+            await qbit.close()
         return 0
     finally:
         await db.close()

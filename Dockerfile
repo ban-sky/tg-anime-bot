@@ -18,8 +18,8 @@ RUN pip install .
 # UID 1000 matches the default PUID on most NAS setups; override with
 # `user:` in docker-compose.yml when your media owner differs.
 RUN useradd --uid 1000 --create-home --shell /usr/sbin/nologin app \
-    && mkdir -p /data /session /downloads \
-    && chown -R app:app /data /session /downloads
+    && mkdir -p /data /session /downloads "/media/动漫" \
+    && chown -R app:app /data /session /downloads /media
 
 USER app
 WORKDIR /app

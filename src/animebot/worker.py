@@ -1,0 +1,292 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Protocol
+
+from animebot.clock import Clock, SystemClock
+from animebot.db import Database
+from animebot.models import Task, TaskKind, TaskState
+from animebot.organizer import Organizer, OrganizeResult, collect_videos
+from animebot.qbittorrent import QbitClient, QbitError, TorrentStatus
+
+logger = logging.getLogger(__name__)
+
+
+class WorkerError(RuntimeError):
+    pass
+
+
+class Notifier(Protocol):
+    async def update(self, task: Task, text: str) -> int | None: ...
+
+
+@dataclass(slots=True)
+class WorkerConfig:
+    poll_interval: float = 5.0
+    idle_interval: float = 5.0
+    metadata_checks: int = 24
+    stalled_timeout: float = 1800.0
+    max_attempts: int = 3
+
+
+class TaskWorker:
+    def __init__(
+        self,
+        db: Database,
+        qbit: QbitClient,
+        organizer: Organizer,
+        notifier: Notifier | None = None,
+        *,
+        config: WorkerConfig | None = None,
+        clock: Clock | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+    ) -> None:
+        self._db = db
+        self._qbit = qbit
+        self._organizer = organizer
+        self._notifier = notifier
+        self._config = config or WorkerConfig()
+        self._clock = clock or SystemClock()
+        self._sleep = sleep or asyncio.sleep
+        self._stop = asyncio.Event()
+        self._last_notified: dict[str, int] = {}
+
+    async def run_forever(self) -> None:
+        logger.info("worker started")
+        while not self._stop.is_set():
+            task = await self._db.next_queued()
+            if task is None:
+                await self._sleep(self._config.idle_interval)
+                continue
+            await self.process(task)
+        logger.info("worker stopped")
+
+    def set_notifier(self, notifier: Notifier | None) -> None:
+        self._notifier = notifier
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    async def process(self, task: Task) -> None:
+        if task.state is not TaskState.QUEUED:
+            return
+        if task.plan is None:
+            await self._fail(task, WorkerError("任务缺少下载计划"), immediate=True)
+            return
+
+        task.state = TaskState.FETCHING
+        task.error = None
+        await self._save(task)
+        await self._notify(task, "⏳ 正在添加任务…")
+
+        try:
+            if task.kind is TaskKind.MAGNET:
+                await self._process_magnet(task)
+            else:
+                raise WorkerError(f"{task.kind.value} 下载将在后续版本接入")
+        except asyncio.CancelledError:
+            raise
+        except WorkerError as exc:
+            await self._fail(task, exc, immediate=True)
+        except QbitError as exc:
+            await self._fail(task, exc)
+        except Exception as exc:  # noqa: BLE001 - keep the queue alive on unexpected errors
+            logger.exception("task %s crashed", task.id)
+            await self._fail(task, exc)
+
+    # ── magnet pipeline ──────────────────────────────────────────────
+
+    async def _process_magnet(self, task: Task) -> None:
+        assert task.plan is not None
+        infohash = task.plan.infohash or ""
+        if not infohash or not task.plan.magnet:
+            raise WorkerError("磁力链接缺少 infohash")
+        await self._qbit.add_magnet(task.plan.magnet)
+        try:
+            await self._qbit.apply_speed_limit()
+        except QbitError as exc:  # non-fatal: rate limit is best effort
+            logger.warning("failed to apply qBittorrent speed limit: %s", exc)
+
+        status = await self._wait_for_metadata(task, infohash)
+        if status is None:
+            raise WorkerError("等待种子元数据超时")
+        task.total_bytes = status.size
+        task.state = TaskState.DOWNLOADING
+        await self._save(task)
+        await self._notify(
+            task,
+            f"⬇️ 开始下载：{_escape(status.name or task.plan.title or infohash)}\n"
+            f"大小：{_gb(status.size)} · 上限 5 MB/s",
+        )
+
+        status = await self._download_loop(task, infohash, status)
+        if status is None:
+            return
+
+        task.state = TaskState.ORGANIZING
+        task.progress = 1.0
+        await self._save(task)
+        await self._notify(task, "📂 下载完成，正在整理文件…")
+
+        results = await self._organize(task, status)
+        task.state = TaskState.DONE
+        task.progress = 1.0
+        task.error = None
+        await self._save(task)
+        await self._notify(task, _done_text(results))
+
+    async def _wait_for_metadata(self, task: Task, infohash: str) -> TorrentStatus | None:
+        for _ in range(self._config.metadata_checks):
+            if await self._cancelled(task):
+                return None
+            status = await self._qbit.status(infohash)
+            if status is not None and status.size > 0:
+                return status
+            await self._sleep(self._config.poll_interval)
+        return None
+
+    async def _download_loop(
+        self, task: Task, infohash: str, status: TorrentStatus
+    ) -> TorrentStatus | None:
+        stalled_since = time.monotonic()
+        last_downloaded = status.downloaded
+        while True:
+            if await self._cancelled(task):
+                await self._delete_torrent(infohash)
+                return None
+            status = await self._qbit.status(infohash)
+            if status is None:
+                raise WorkerError("qBittorrent 中找不到该种子")
+            if status.is_error:
+                raise WorkerError(f"qBittorrent 报错：{status.state}")
+            if await self._cancelled(task):
+                await self._delete_torrent(infohash)
+                return None
+
+            task.downloaded_bytes = status.downloaded
+            task.total_bytes = status.size
+            task.progress = min(max(status.progress, 0.0), 1.0)
+            await self._save(task)
+            await self._progress_notify(task, status)
+
+            if status.downloaded > last_downloaded:
+                last_downloaded = status.downloaded
+                stalled_since = time.monotonic()
+            elif time.monotonic() - stalled_since > self._config.stalled_timeout:
+                raise WorkerError(f"下载停滞超过 {self._config.stalled_timeout / 60:.0f} 分钟")
+
+            if status.is_complete:
+                return status
+            await self._sleep(self._config.poll_interval)
+
+    async def _organize(self, task: Task, status: TorrentStatus) -> list[OrganizeResult]:
+        if not status.content_path:
+            raise WorkerError("qBittorrent 没有返回内容路径")
+        root = Path(status.content_path)
+        videos = collect_videos(root)
+        if not videos:
+            raise WorkerError(f"下载内容里没有视频文件：{root}")
+        results: list[OrganizeResult] = []
+        for video in videos:
+            results.append(self._organizer.organize(video, task.plan))
+        return results
+
+    # ── helpers ──────────────────────────────────────────────────────
+
+    async def _cancelled(self, task: Task) -> bool:
+        fresh = await self._db.task_by_id(task.id)
+        if fresh is not None and fresh.state is TaskState.CANCELLED:
+            task.state = TaskState.CANCELLED
+            return True
+        return False
+
+    async def _delete_torrent(self, infohash: str) -> None:
+        try:
+            await self._qbit.delete(infohash, delete_files=False)
+        except QbitError as exc:
+            logger.warning("failed to remove cancelled torrent %s: %s", infohash, exc)
+
+    async def _fail(self, task: Task, exc: Exception, immediate: bool = False) -> None:
+        task.attempts += 1
+        task.error = str(exc)[:500]
+        if task.attempts >= self._config.max_attempts or immediate:
+            task.state = TaskState.FAILED
+            await self._save(task)
+            await self._notify(task, f"❌ 任务失败：{_escape(task.error)}")
+            logger.error("task %s failed: %s", task.id, exc)
+            return
+        task.state = TaskState.QUEUED
+        await self._save(task)
+        await self._notify(
+            task,
+            f"⚠️ 第 {task.attempts} 次尝试失败，稍后重试：{_escape(task.error)}",
+        )
+
+    async def _save(self, task: Task) -> None:
+        task.updated_at = self._clock.now().isoformat()
+        await self._db.save_task(task)
+
+    async def _notify(self, task: Task, text: str) -> None:
+        if self._notifier is None or not task.chat_id:
+            return
+        try:
+            message_id = await self._notifier.update(task, text)
+        except Exception:  # noqa: BLE001 - notifications must not break downloading
+            logger.exception("failed to update status message for task %s", task.id)
+            return
+        if message_id and message_id != task.status_message_id:
+            task.status_message_id = message_id
+            await self._db.save_task(task)
+
+    async def _progress_notify(self, task: Task, status: TorrentStatus) -> None:
+        bucket = int(task.progress * 10)
+        if self._last_notified.get(task.id) == bucket:
+            return
+        self._last_notified[task.id] = bucket
+        await self._notify(
+            task,
+            f"⬇️ {task.progress * 100:.1f}% · {_gb(status.downloaded)}/{_gb(status.size)} · "
+            f"{status.dlspeed / 1024 / 1024:.1f} MB/s · {_eta(status.eta)}",
+        )
+
+
+def _gb(value: int | float) -> str:
+    return f"{value / 1024**3:.2f} GB"
+
+
+def _eta(seconds: int) -> str:
+    if seconds <= 0 or seconds >= 8640000:
+        return "ETA 未知"
+    minutes = math.ceil(seconds / 60)
+    if minutes < 60:
+        return f"ETA {minutes} 分钟"
+    return f"ETA {minutes // 60} 小时 {minutes % 60} 分"
+
+
+def _escape(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _done_text(results: list[OrganizeResult]) -> str:
+    if not results:
+        return "✅ 完成"
+    lines = ["✅ 下载完成"]
+    for result in results:
+        suffix = ""
+        if result.unidentified:
+            suffix = "（未识别，已放入 _未识别）"
+        elif result.cross_device:
+            suffix = "（跨盘复制）"
+        lines.append(f"· {_escape(result.destination.name)}{suffix}")
+    return "\n".join(lines)
+
+
+def utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
