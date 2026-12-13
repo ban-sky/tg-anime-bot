@@ -1,0 +1,16 @@
+.git
+.github
+.env
+*.session
+session/
+data/
+downloads/
+media/
+qbittorrent/
+tests/
+docs/
+__pycache__
+*.py[cod]
+.venv
+.pytest_cache
+.ruff_cache

@@ -1,0 +1,47 @@
+name: tg-anime-bot
+
+# Minimal stack: the bot plus a bundled qBittorrent sharing one downloads
+# volume. Jellyfin stays external and points at ${MEDIA_DIR}.
+#
+# 1. cp .env.example .env   (set BOT_TOKEN and ADMIN_USER_ID at minimum)
+# 2. docker compose up -d --build
+# 3. docker compose logs -f animebot
+
+services:
+  animebot:
+    build:
+      context: .
+    image: tg-anime-bot:local
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      DATA_DIR: /data
+      DOWNLOAD_DIR: /downloads
+      MEDIA_DIR: /media/动漫
+      TELEGRAM_SESSION_PATH: /session/animebot
+      QBIT_URL: http://qbittorrent:8080
+    volumes:
+      - ./data:/data
+      - ./session:/session
+      - ${DOWNLOADS_DIR:-./downloads}:/downloads
+      - ${MEDIA_DIR:-./media}:/media
+    depends_on:
+      qbittorrent:
+        condition: service_started
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    restart: unless-stopped
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Asia/Shanghai}
+      WEBUI_PORT: "8080"
+    ports:
+      # Keep the WebUI on localhost only; change QBIT_WEBUI_PORT if it clashes.
+      - "127.0.0.1:${QBIT_WEBUI_PORT:-8081}:8080"
+    volumes:
+      - ./qbittorrent:/config
+      - ${DOWNLOADS_DIR:-./downloads}:/downloads
