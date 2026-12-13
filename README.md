@@ -10,7 +10,7 @@ qBittorrent 或 MTProto → 识别改名 → 硬链接进 Jellyfin 媒体库。
 
 已实现（v0.1.0）：
 
-- Telegram Bot 仅服务单一管理员：`/start`、`/help`、`/status`、`/health`、`/cancel <id>`。
+- Telegram Bot 仅服务单一管理员：`/start`、`/help`、`/status`、`/health`、`/cancel <id>`、`/retry <id>`。
 - 三种来源：
   - 磁力链接 → 内置 qBittorrent → 校验元数据 / 限速 / 进度 / 停滞检测；
   - 匿名 HTTP(S) 直链 → 支持 `Range` 断点续传、限速、取消；
@@ -134,7 +134,7 @@ docker compose run --rm animebot animebot-login --phone +8613800000000
 - 频道消息：`https://t.me/channel_name/123` 或 `@channel_name/123`
 
 Bot 会回复任务 ID 与状态消息；`/status` 查看进行中的任务，`/cancel <id>` 取消，
-`/health` 查看账号状态。
+`/retry <id>` 重新排队失败/已取消的任务，`/health` 查看账号状态。
 
 ### 账号配额（硬编码，代码优先取最严格阶段）
 
@@ -241,6 +241,7 @@ qB 排障、磁盘与权限、备份/升级/回滚。
 - 下载完成后种子保留在 qB 中继续做种，不会自动删除；磁盘清理需手动或自行加计划任务。
 - qBittorrent 的下载与媒体目录跨文件系统时，Organizer 会复制而不是硬链接。
 - 未实现 `t.me/c`、邀请链接、网盘、字幕选择、多用户。
+- “只下动漫”是使用约定，代码不做内容判定。
 
 ## 变更记录
 

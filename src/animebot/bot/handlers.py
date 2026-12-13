@@ -32,7 +32,7 @@ HELP_TEXT = (
     "· 发送磁力链接 → 加入下载队列\n"
     "· 发送 HTTP(S) 直链 → 加入下载队列（仅匿名直链）\n"
     "· 发送公开频道帖子链接 → 识别后加入队列（需 userbot 在线）\n\n"
-    "命令：/status 队列 · /health 账号状态 · /cancel &lt;id&gt; 取消任务"
+    "命令：/status 队列 · /health 账号状态 · /cancel &lt;id&gt; 取消 · /retry &lt;id&gt; 重试"
 )
 
 
@@ -94,6 +94,28 @@ async def cmd_cancel(message: Message, db: Database) -> None:
     task.state = TaskState.CANCELLED
     await db.save_task(task)
     await message.answer(f"已取消 <code>{task.id}</code>。")
+
+
+@router.message(Command("retry"))
+async def cmd_retry(message: Message, db: Database) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) != 2:
+        await message.answer("用法：/retry &lt;任务ID&gt;（仅失败或已取消的任务）")
+        return
+    task = await db.task_by_id(parts[1].strip())
+    if task is None:
+        await message.answer("没有这个任务。")
+        return
+    if task.state not in (TaskState.FAILED, TaskState.CANCELLED):
+        await message.answer(f"任务当前是 {task.state.value}，只有失败/已取消的任务能重试。")
+        return
+    task.state = TaskState.QUEUED
+    task.error = None
+    task.attempts = 0
+    task.progress = 0.0
+    task.downloaded_bytes = 0
+    await db.save_task(task)
+    await message.answer(f"🔁 已重新排队 <code>{task.id}</code>。")
 
 
 @router.message()

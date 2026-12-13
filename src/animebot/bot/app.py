@@ -27,6 +27,7 @@ COMMANDS = [
     BotCommand(command="status", description="任务队列"),
     BotCommand(command="health", description="账号状态"),
     BotCommand(command="cancel", description="取消任务"),
+    BotCommand(command="retry", description="重试失败/取消的任务"),
 ]
 
 
