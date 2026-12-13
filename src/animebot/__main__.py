@@ -11,6 +11,7 @@ from animebot.clock import SystemClock
 from animebot.config import Settings
 from animebot.db import Database
 from animebot.guard import AccountGuard
+from animebot.http_source import HttpDownloader
 from animebot.metadata import BangumiClient, MetadataResolver, TmdbClient
 from animebot.organizer import Organizer
 from animebot.qbittorrent import QbitClient
@@ -99,6 +100,7 @@ async def amain(args: argparse.Namespace) -> int:
             guard=guard,
             download_dir=settings.download_dir / "telegram",
             resolver=resolver,
+            http_downloader=HttpDownloader(speed_limit_mbps=settings.speed_limit_mbps),
         )
         logger.info("qBittorrent: %s (save path %s)", settings.qbit_url, settings.qbit_save_path)
         try:

@@ -9,10 +9,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlparse
 
 from animebot.clock import Clock, SystemClock
 from animebot.db import Database
 from animebot.guard import AccountGuard, GuardError
+from animebot.http_source import HttpDownloader, HttpDownloadError
 from animebot.metadata import MetadataResolver
 from animebot.models import Task, TaskKind, TaskState
 from animebot.organizer import Organizer, OrganizeResult, collect_videos, parse_media_name
@@ -64,6 +66,7 @@ class TaskWorker:
         guard: AccountGuard | None = None,
         download_dir: Path = Path("/downloads/telegram"),
         resolver: MetadataResolver | None = None,
+        http_downloader: HttpDownloader | None = None,
     ) -> None:
         self._db = db
         self._qbit = qbit
@@ -74,6 +77,7 @@ class TaskWorker:
         self._guard = guard
         self._download_dir = download_dir
         self._resolver = resolver
+        self._http = http_downloader
         self._config = config or WorkerConfig()
         self._clock = clock or SystemClock()
         self._sleep = sleep or asyncio.sleep
@@ -113,6 +117,8 @@ class TaskWorker:
                 await self._process_magnet(task)
             elif task.kind is TaskKind.TELEGRAM_FILE:
                 await self._process_telegram(task)
+            elif task.kind is TaskKind.HTTP:
+                await self._process_http(task)
             else:
                 raise WorkerError(f"{task.kind.value} 下载将在后续版本接入")
         except asyncio.CancelledError:
@@ -135,6 +141,70 @@ class TaskWorker:
         except Exception as exc:  # noqa: BLE001 - keep the queue alive on unexpected errors
             logger.exception("task %s crashed", task.id)
             await self._fail(task, exc)
+
+    async def _process_http(self, task: Task) -> None:
+        assert task.plan is not None
+        plan = task.plan
+        if self._http is None:
+            raise WorkerError("直链下载器未初始化")
+        if not plan.http_url:
+            raise WorkerError("任务缺少直链地址")
+        fallback = Path(urlparse(plan.http_url).path).name or "download.bin"
+        name = safe_download_name(plan.file_name or plan.title or fallback, fallback)
+        destination = self._download_dir / task.id / name
+
+        task.state = TaskState.DOWNLOADING
+        task.downloaded_bytes = 0
+        task.total_bytes = plan.file_size
+        await self._save(task)
+        await self._notify(task, f"⬇️ 开始下载：{_escape(name)}")
+
+        async def on_progress(done: int, total: int) -> None:
+            task.downloaded_bytes = done
+            task.total_bytes = total or task.total_bytes
+            task.progress = min(done / task.total_bytes, 1.0) if task.total_bytes else 0.0
+            await self._save(task)
+            bucket = int(task.progress * 10)
+            if self._last_notified.get(task.id) != bucket:
+                self._last_notified[task.id] = bucket
+                await self._notify(
+                    task,
+                    f"⬇️ {task.progress * 100:.1f}% · {_gb(done)}/{_gb(task.total_bytes)}",
+                )
+
+        try:
+            await self._http.download(
+                plan.http_url,
+                destination,
+                on_progress=on_progress,
+                is_cancelled=lambda: self._cancelled(task),
+            )
+        except HttpDownloadError as exc:
+            raise WorkerError(str(exc)) from exc
+
+        task.progress = 1.0
+        task.state = TaskState.ORGANIZING
+        await self._save(task)
+        results = await self._organize_path(task, destination)
+        task.state = TaskState.DONE
+        task.error = None
+        await self._save(task)
+        await self._notify(task, _done_text(results))
+
+    async def _organize_path(self, task: Task, path: Path) -> list[OrganizeResult]:
+        if self._resolver is not None and task.plan is not None:
+            guess = parse_media_name(path.name)
+            metadata = await self._resolver.resolve(task.plan.title or guess.title)
+            if metadata is not None:
+                task.plan.title = metadata.title
+                if metadata.year:
+                    task.plan.year = metadata.year
+                if metadata.season:
+                    task.plan.season = metadata.season
+                if metadata.episode:
+                    task.plan.episode = metadata.episode
+                await self._save(task)
+        return [self._organizer.organize(path, task.plan)]
 
     # ── magnet pipeline ──────────────────────────────────────────────
 

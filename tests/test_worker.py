@@ -18,6 +18,15 @@ async def no_sleep(_seconds: float) -> None:
     return None
 
 
+class FakeHttp:
+    async def download(self, url, destination, *, on_progress=None, is_cancelled=None):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"video")
+        if on_progress is not None:
+            await on_progress(5, 5)
+        return destination
+
+
 class FakeQbit:
     def __init__(self, statuses: list[TorrentStatus | None] | None = None) -> None:
         self.statuses = list(statuses or [])
@@ -262,7 +271,7 @@ async def test_complete_without_video_fails(tmp_path: Path, db: Database) -> Non
     assert stored.error is not None and "没有视频文件" in stored.error
 
 
-async def test_unsupported_kind_fails_immediately(tmp_path: Path, db: Database) -> None:
+async def test_http_without_downloader_fails_immediately(tmp_path: Path, db: Database) -> None:
     task_plan = plan(
         kind=TaskKind.HTTP, magnet=None, infohash=None, http_url="https://example.com/a.mkv"
     )
@@ -275,4 +284,32 @@ async def test_unsupported_kind_fails_immediately(tmp_path: Path, db: Database) 
     stored = await db.task_by_id(task.id)
     assert stored is not None
     assert stored.state is TaskState.FAILED
-    assert stored.error is not None and "后续版本" in stored.error
+    assert stored.error is not None and "直链下载器" in stored.error
+
+
+async def test_http_success(db: Database, tmp_path: Path) -> None:
+    task_plan = plan(
+        kind=TaskKind.HTTP,
+        magnet=None,
+        infohash=None,
+        http_url="https://example.com/a.mkv",
+    )
+    organizer = FakeOrganizer()
+    worker = TaskWorker(
+        db,
+        FakeQbit(),  # type: ignore[arg-type]
+        organizer,
+        FakeNotifier(),
+        sleep=no_sleep,
+        download_dir=tmp_path / "downloads",
+        http_downloader=FakeHttp(),  # type: ignore[arg-type]
+    )
+    task = await add_task(db, task_plan, kind=TaskKind.HTTP, source_url="https://example.com/a.mkv")
+
+    await worker.process(task)
+
+    stored = await db.task_by_id(task.id)
+    assert stored is not None
+    assert stored.state is TaskState.DONE
+    assert stored.progress == 1.0
+    assert organizer.calls and organizer.calls[0][0].read_bytes() == b"video"
